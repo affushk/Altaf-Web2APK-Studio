@@ -1,37 +1,245 @@
 name: Generate Web2APK
 on:
   push:
-    branches: [ main ]
+    branches: [ main, preview/web2apk-build-form ]
     paths: ['web2apk-config.json','.github/workflows/build-apk.yml','app/**']
   workflow_dispatch:
+    inputs:
+      website_url:
+        description: 'Website HTTPS URL (blank uses the saved config)'
+        type: string
+      app_name:
+        description: 'App name shown on Android'
+        type: string
+      package_name:
+        description: 'Android package ID, e.g. com.altaf.atdesignertest'
+        type: string
+      icon:
+        description: 'Optional: icons/my-icon.png or direct HTTPS PNG/JPG/WebP URL'
+        type: string
+      orientation:
+        description: 'Screen orientation (blank uses config)'
+        type: choice
+        options: ['', 'unspecified', 'portrait', 'landscape']
+      version_name:
+        description: 'Version shown to users, e.g. 1.0.0'
+        type: string
+      version_code:
+        description: 'Update number: increase for a newer build'
+        type: string
+      accent_color:
+        description: 'Optional app accent HEX, e.g. #6750A4'
+        type: string
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare icon support
+        run: python -m pip install 'Pillow==12.2.0'
       - name: Configure target
+        env:
+          APP_WEBSITE_URL: ${{ inputs.website_url }}
+          APP_APP_NAME: ${{ inputs.app_name }}
+          APP_PACKAGE_NAME: ${{ inputs.package_name }}
+          APP_ICON: ${{ inputs.icon }}
+          APP_ORIENTATION: ${{ inputs.orientation }}
+          APP_VERSION_NAME: ${{ inputs.version_name }}
+          APP_VERSION_CODE: ${{ inputs.version_code }}
+          APP_ACCENT_COLOR: ${{ inputs.accent_color }}
         run: |
           python3 - <<'PY'
-          import json,re,pathlib
-          c=json.loads(pathlib.Path("web2apk-config.json").read_text()); url=c["website_url"].strip(); name=c["app_name"].strip(); pkg=c["package_name"].strip()
-          if not re.match(r"^https?://",url): raise SystemExit("URL must start with http:// or https://")
-          if not re.match(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$",pkg): raise SystemExit("Invalid package name")
-          color=lambda x: x if re.match(r"^#[0-9A-Fa-f]{6}$",x) else (_ for _ in ()).throw(SystemExit("Invalid HEX color"))
-          java_name=name.replace("\\","\\\\").replace('"','\\"')
-          reps={
-           "app/src/main/java/com/altaf/web2apk/MainActivity.java":{"__WEB2APK_URL__":url.replace("\\","\\\\").replace('"','\\"'),"__APP_NAME_JAVA__":java_name,"__SPLASH_BG__":color(c.get("splash_background","#101014")),"__ACCENT__":color(c.get("accent_color","#6750A4")),"__SPLASH_MS__":str(int(c.get("splash_duration_ms",900))),"__JS_ENABLED__":str(bool(c.get("javascript",True))).lower(),"__ZOOM_ENABLED__":str(bool(c.get("zoom",False))).lower(),"__EXTERNAL_LINKS__":str(bool(c.get("external_links_in_browser",False))).lower()},
-           "app/src/main/AndroidManifest.xml":{"__APP_NAME__":name.replace("&","&amp;").replace('"',"&quot;").replace("<","&lt;").replace(">","&gt;"),"__ORIENTATION__":c.get("orientation","unspecified")},
-           "app/build.gradle.kts":{"__PACKAGE_NAME__":pkg}}
-          for fn,rr in reps.items():
-           p=pathlib.Path(fn);s=p.read_text()
-           for a,b in rr.items():s=s.replace(a,b)
-           p.write_text(s)
+          import ipaddress
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import socket
+          import subprocess
+          from urllib.parse import urlsplit
+          from xml.sax.saxutils import quoteattr
+          
+          ROOT = Path.cwd()
+          c = json.loads(Path('web2apk-config.json').read_text(encoding='utf-8'))
+          
+          def value(key, default=''):
+              return os.environ.get('APP_' + key.upper(), '').strip() or str(c.get(key, default)).strip()
+          
+          def fail(message):
+              raise SystemExit(message)
+          
+          def text(field, s, limit):
+              if not s or len(s) > limit or any(ord(ch) in range(32) or 127 <= ord(ch) <= 159 for ch in s):
+                  fail('Invalid ' + field)
+              return s
+          
+          def https(field, s):
+              s = text(field, s, 2048)
+              try:
+                  p = urlsplit(s)
+                  if p.scheme != 'https' or not p.hostname or p.port not in (None, 443) or p.username is not None:
+                      raise ValueError()
+                  if '\\' in s or any(ch.isspace() for ch in s):
+                      raise ValueError()
+              except ValueError:
+                  fail(field + ' must be a valid HTTPS URL without a login')
+              return p
+          
+          def color(key, default):
+              s = value(key, default)
+              if not re.fullmatch(r'#[0-9A-Fa-f]{6}', s):
+                  fail(key + ' must look like #101014')
+              return s
+          
+          def flag(key, default):
+              s = value(key, default).lower()
+              if s not in ('true', 'false'):
+                  fail('Invalid ' + key)
+              return s
+          
+          def replace(path, values):
+              p = Path(path)
+              original = p.read_text(encoding='utf-8')
+              if any(k not in original for k in values):
+                  fail('Missing template marker in ' + str(p))
+              pattern = '|'.join(re.escape(k) for k in sorted(values, key=len, reverse=True))
+              p.write_text(re.sub(pattern, lambda m: values[m.group()], original), encoding='utf-8')
+          
+          core = [bool(os.environ.get('APP_'+k, '').strip()) for k in ('WEBSITE_URL', 'APP_NAME', 'PACKAGE_NAME')]
+          if any(core) and not all(core):
+              fail('Enter Website URL, App Name and Package Name together for a new app')
+          url = value('website_url')
+          https('Website URL', url)
+          name = text('app name', value('app_name'), 60)
+          package = value('package_name')
+          if len(package) > 150 or not re.fullmatch(r'[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+', package):
+              fail('Package name must look like com.altaf.myapp')
+          orientation = value('orientation', 'unspecified')
+          if orientation not in ('unspecified', 'portrait', 'landscape'):
+              fail('Invalid orientation')
+          version = value('version_name', '1.0')
+          if not re.fullmatch(r'\d{1,4}(?:\.\d{1,4}){0,3}', version):
+              fail('Version name must look like 1.0.0')
+          version_code = value('version_code', '1')
+          if not re.fullmatch(r'[1-9]\d{0,9}', version_code) or int(version_code) > 2100000000:
+              fail('Version code must be 1 to 2100000000')
+          splash = value('splash_duration_ms', '900')
+          if not re.fullmatch(r'\d{1,4}', splash) or int(splash) > 5000:
+              fail('Splash duration must be 0 to 5000 ms')
+          bg, accent = color('splash_background', '#101014'), color('accent_color', '#6750A4')
+          java = lambda s: s.replace('\\', '\\\\').replace('"', '\\"')
+          
+          icon_ref = value('icon')
+          resource = Path('app/src/main/res')
+          if icon_ref:
+              from io import BytesIO
+              from PIL import Image, ImageOps
+              max_bytes = 4 * 1024 * 1024
+              if icon_ref.startswith('https://'):
+                  p = https('Icon URL', icon_ref)
+                  host = p.hostname
+                  if not re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)+', host):
+                      fail('Icon URL must use a public DNS hostname')
+                  try:
+                      ips = sorted({row[4][0] for row in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)})
+                  except OSError:
+                      fail('Icon host could not be resolved')
+                  if not ips or any(not ipaddress.ip_address(ip).is_global or ipaddress.ip_address(ip).is_multicast for ip in ips):
+                      fail('Icon URL must resolve to public IPv4')
+                  dest = Path(os.environ.get('RUNNER_TEMP', '/tmp')) / 'web2apk-icon.input'
+                  try:
+                      result = subprocess.run(['curl', '--disable', '--globoff', '--noproxy', '*', '--proto', '=https', '--resolve',
+                                               host + ':443:' + ips[0], '--max-filesize', str(max_bytes),
+                                               '--max-time', '15', '--fail', '--silent', '--output', str(dest),
+                                               '--write-out', '%{http_code}', '--url', icon_ref],
+                                              capture_output=True, text=True, check=True)
+                      if result.stdout != '200':
+                          fail('Use a direct public image URL (redirects are not followed)')
+                      if dest.stat().st_size > max_bytes:
+                          fail('Icon exceeds 4 MB')
+                      icon_bytes = dest.read_bytes()
+                  except (OSError, subprocess.CalledProcessError):
+                      fail('Icon download failed; use a direct PNG/JPG/WebP link under 4 MB')
+                  finally:
+                      dest.unlink(missing_ok=True)
+              else:
+                  src = Path(icon_ref)
+                  if src.is_absolute() or '..' in src.parts or src.parts[:1] != ('icons',) or not src.resolve().is_relative_to((ROOT/'icons').resolve()) or (ROOT/'icons').is_symlink() or not src.is_file():
+                      fail('Use icons/my-icon.png or a direct public HTTPS image URL')
+                  if src.stat().st_size > max_bytes:
+                      fail('Icon exceeds 4 MB')
+                  icon_bytes = src.read_bytes()
+              Image.MAX_IMAGE_PIXELS = 2048 * 2048
+              try:
+                  with Image.open(BytesIO(icon_bytes), formats=('PNG', 'JPEG', 'WEBP')) as source:
+                      if not 48 <= min(source.size) or max(source.size) > 2048 or getattr(source, 'is_animated', False):
+                          fail('Icon must be a static image, 48 to 2048 px per side')
+                      artwork = ImageOps.exif_transpose(source).convert('RGBA')
+              except (OSError, Image.DecompressionBombError):
+                  fail('Icon is not a readable PNG, JPEG or WebP')
+              for density, size in [('mdpi',48),('hdpi',72),('xhdpi',96),('xxhdpi',144),('xxxhdpi',192)]:
+                  p = resource / ('mipmap-' + density)
+                  p.mkdir(parents=True, exist_ok=True)
+                  canvas = Image.new('RGBA', (size,size), accent)
+                  fg = ImageOps.contain(artwork, (round(size * .84), round(size * .84)), Image.Resampling.LANCZOS)
+                  canvas.alpha_composite(fg, ((size - fg.width)//2, (size - fg.height)//2))
+                  canvas.save(p / 'web2apk_icon.png')
+              adaptive = resource/'mipmap-anydpi-v26'
+              adaptive.mkdir(parents=True, exist_ok=True)
+              draw = resource/'drawable-nodpi'
+              draw.mkdir(parents=True, exist_ok=True)
+              layer = Image.new('RGBA',(432,432))
+              fg = ImageOps.contain(artwork,(250,250), Image.Resampling.LANCZOS)
+              layer.alpha_composite(fg,((432-fg.width)//2,(432-fg.height)//2))
+              layer.save(draw/'web2apk_icon_foreground.png')
+              (adaptive/'web2apk_icon.xml').write_text(
+                  '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">'
+                  '<background android:drawable="@color/web2apk_icon_background"/>'
+                  '<foreground android:drawable="@drawable/web2apk_icon_foreground"/></adaptive-icon>', encoding='utf-8')
+              values = resource/'values'
+              values.mkdir(parents=True, exist_ok=True)
+              (values/'web2apk_icon.xml').write_text('<resources><color name="web2apk_icon_background">'+accent+'</color></resources>', encoding='utf-8')
+          
+          manifest = {'"__APP_NAME__"': quoteattr(name), '__ORIENTATION__': orientation,
+                      'android:usesCleartextTraffic="true"': 'android:usesCleartextTraffic="false"'}
+          if icon_ref:
+              manifest['<application '] = '<application android:icon="@mipmap/web2apk_icon" android:roundIcon="@mipmap/web2apk_icon" '
+          replace('app/src/main/AndroidManifest.xml', manifest)
+          replace('app/build.gradle.kts', {'__PACKAGE_NAME__': package, 'versionCode=1': 'versionCode='+version_code,
+                                            'versionName="1.0"': 'versionName="'+version+'"'})
+          replace('app/src/main/java/com/altaf/web2apk/MainActivity.java', {
+              '__WEB2APK_URL__': java(url), '__APP_NAME_JAVA__': java(name), '__SPLASH_BG__': bg,
+              '__ACCENT__': accent, '__SPLASH_MS__': str(int(splash)), '__JS_ENABLED__': flag('javascript', 'true'),
+              '__ZOOM_ENABLED__': flag('zoom', 'false'), '__EXTERNAL_LINKS__': flag('external_links_in_browser','false'),
+              'WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE': 'WebSettings.MIXED_CONTENT_NEVER_ALLOW',
+              's.setAllowFileAccess(true)': 's.setAllowFileAccess(false)',
+              '<button style=': '<a style=',
+              'onclick=\'location.href=\\""+HOME+"\\"\'>Retry</button>': 'href=\\""+android.text.TextUtils.htmlEncode(HOME)+"\\">Retry</a>',
+          })
+          summary = os.environ.get('GITHUB_STEP_SUMMARY')
+          if summary:
+              with open(summary, 'a', encoding='utf-8') as out:
+                  out.write('### APK settings\n\n- Package: '+package+'\n- Version: '+version+' ('+version_code+
+                            ')\n- Orientation: '+orientation+'\n- Custom launcher icon: '+('Yes' if icon_ref else 'No')+
+                            '\n\nDebug APK for device testing. Download and unzip the APK artifact below.\n')
           PY
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '17'}
       - uses: gradle/actions/setup-gradle@v4
         with: {gradle-version: '8.9'}
-      - name: Build APK
+      - name: Build test APK
         run: gradle :app:assembleDebug --stacktrace
       - uses: actions/upload-artifact@v4
-        with: {name: Generated-Web2APK, path: app/build/outputs/apk/debug/app-debug.apk}
+        with:
+          name: Generated-Web2APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7
+          if-no-files-found: error
